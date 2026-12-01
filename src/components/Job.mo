@@ -152,5 +152,15 @@ module Jobs {
                 _startJob<system>(name);
             };
         };
+        // Only stopped jobs are started: re-creating a running timer would push back its next run.
+        public func forceRestartJobs<system>() {
+            logger("[INFO][Job] Force restarting stopped jobs");
+            active();
+            for ((name, job) in Iter.toArray(_jobs.entries()).vals()) {
+                if (Option.isNull(job.timerId)) {
+                    _startJob<system>(name);
+                };
+            };
+        };
     };
 };

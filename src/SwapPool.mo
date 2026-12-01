@@ -118,7 +118,7 @@ shared (initMsg) actor class SwapPool(
 
     private stable var _admins : [Principal] = [
         // admin principal
-        Principal.fromText("gnwl7-dayd7-7pyfd-xtmui-2nhua-ag4ry-a4pmo-3sbee-tkgqs-7ae3z-fqe"),
+        Principal.fromText("zka7g-2bsmx-4redq-x27yl-cfyzq-sfmif-rkhaj-tpen5-z33x2-eiv4b-aqe"),
         // info sync principal
         Principal.fromText("3c2zg-cvcgp-luz2w-ju52z-yvpuw-rxzdb-ibih4-ppsli-6qj7a-wg5ch-oae"),
     ];
@@ -3290,7 +3290,7 @@ shared (initMsg) actor class SwapPool(
     };
 
     // --------------------------- Version Control ------------------------------------
-    private var _version : Text = "3.7.3";
+    private var _version : Text = "3.7.4";
     public query func getVersion() : async Text { _version };
     // --------------------------- mistransfer recovery ------------------------------------
     public shared({caller}) func getMistransferBalance(token: Types.Token) : async Result.Result<Nat, Types.Error> {
@@ -3464,6 +3464,11 @@ shared (initMsg) actor class SwapPool(
     public shared({caller}) func activeJobs() : async () {
         _checkAdminPermission(caller);
         _jobService.active();
+    };
+    public shared({caller}) func forceRestartJobs() : async { level: Job.Level; jobs: [Job.JobInfo] } {
+        _checkAdminPermission(caller);
+        _jobService.forceRestartJobs<system>();
+        return _jobService.getJobs();
     };
     _jobService.createJob<system>("SyncTokenFeeJob", 3600, _syncTokenFeeJob);
     _jobService.createJob<system>("WithdrawFeeJob", 3600 * 24 * 7, _claimSwapFeeRepurchaseJob);
