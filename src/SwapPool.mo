@@ -13,6 +13,7 @@ import Error "mo:base/Error";
 import Time "mo:base/Time";
 import Timer "mo:base/Timer";
 import RBTree "mo:base/RBTree";
+import HashMap "mo:base/HashMap";
 import Bool "mo:base/Bool";
 import Prim "mo:⛔";
 
@@ -34,6 +35,7 @@ import SqrtPriceMath "./libraries/SqrtPriceMath";
 import Tick "./libraries/Tick";
 import BlockTimestamp "./libraries/BlockTimestamp";
 import TickBitmap "./libraries/TickBitmap";
+import BitMath "./libraries/BitMath";
 import FullMath "./libraries/FullMath";
 import SwapMath "./libraries/SwapMath";
 import FixedPoint128 "./libraries/FixedPoint128";
@@ -1251,6 +1253,30 @@ shared (initMsg) actor class SwapPool(
         };
     };
 
+    // Lowest initialized tick when zeroForOne, highest otherwise; null when no tick is initialized.
+    private func _outermostInitializedTick(zeroForOne : Bool) : Result.Result<?Int, Text> {
+        var outermostWord : ?Int = null;
+        for ((wordPos, bits) in _positionTickService.getTickBitmaps().entries()) {
+            if (bits != 0) {
+                outermostWord := switch (outermostWord) {
+                    case (null) { ?wordPos };
+                    case (?current) { if (zeroForOne) { ?Int.min(current, wordPos) } else { ?Int.max(current, wordPos) } };
+                };
+            };
+        };
+        switch (outermostWord) {
+            case (null) { return #ok(null); };
+            case (?wordPos) {
+                let bits = SafeUint.Uint256(Option.get(_positionTickService.getTickBitmaps().get(wordPos), 0));
+                let bitResult = if (zeroForOne) { BitMath.leastSignificantBit(bits) } else { BitMath.mostSignificantBit(bits) };
+                switch (bitResult) {
+                    case (#ok(bitPos)) { return #ok(?((wordPos * 256 + bitPos) * _tickSpacing)); };
+                    case (#err(code)) { return #err(code); };
+                };
+            };
+        };
+    };
+
     private func _computeSwap(args : Types.SwapArgs, operator : Principal, effective : Bool) : Result.Result<{ amount0 : Int; amount1 : Int }, Text> {
         var amountIn = TextUtils.toInt(args.amountIn);
         if (amountIn <= 0) { return #err("Illegal amountIn") };
@@ -1290,9 +1316,27 @@ shared (initMsg) actor class SwapPool(
             var liquidity : Nat = cache.liquidityStart;
         };
         var feeAmount = 0;
+        var outermostTick : ?Int = null;
+        var outermostTickLoaded = false;
 
         // continue swapping as long as we haven't used the entire input/output and haven't reached the price limit
-        while (Int.notEqual(state.amountSpecifiedRemaining, 0) and Int.notEqual(state.sqrtPriceX96, sqrtPriceLimitX96)) {
+        label swapLoop while (Int.notEqual(state.amountSpecifiedRemaining, 0) and Int.notEqual(state.sqrtPriceX96, sqrtPriceLimitX96)) {
+            // With zero liquidity and no initialized tick left to cross, every remaining step moves zero amounts.
+            // Only the read-only path may stop here; an effective swap must still move the price to the limit.
+            if ((not effective) and state.liquidity == 0) {
+                if (not outermostTickLoaded) {
+                    outermostTick := switch (_outermostInitializedTick(args.zeroForOne)) {
+                        case (#ok(result)) { result };
+                        case (#err(code)) { return #err("find outermost initialized tick failed: " # debug_show (code)); };
+                    };
+                    outermostTickLoaded := true;
+                };
+                let hasTickAhead = switch (outermostTick) {
+                    case (null) { false };
+                    case (?tick) { if (args.zeroForOne) { tick <= state.tick } else { tick > state.tick } };
+                };
+                if (not hasTickAhead) { break swapLoop; };
+            };
             var nextInitializedTickWithinOneWord = switch (
                 TickBitmap.nextInitializedTickWithinOneWord(
                     _positionTickService.getTickBitmaps(),
@@ -2802,6 +2846,7 @@ shared (initMsg) actor class SwapPool(
 
     public shared (msg) func getTokenBalance() : async { token0 : Nat; token1 : Nat; } {
         _assertAccessible(msg.caller);
+        _checkAdminPermission(msg.caller);
         var canisterId = Principal.fromActor(this);
         return {
             token0 = await _token0Act.balanceOf({ owner = canisterId; subaccount = null; });
@@ -3116,11 +3161,12 @@ shared (initMsg) actor class SwapPool(
         });
     };
 
-    public query func getSwapRecordState() : async Result.Result<{
+    public query (msg) func getSwapRecordState() : async Result.Result<{
         records : [Types.SwapRecordInfo];
         retryCount : Nat;
         errors : [Types.PushError];
     }, Types.Error> {
+        _checkAdminPermission(msg.caller);
         var swapRecordState = _swapRecordService.getState();
         return #ok({
             records = swapRecordState.records;
@@ -3284,19 +3330,41 @@ shared (initMsg) actor class SwapPool(
             case (#depositAllAndMint _)      { CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or Prim.isController(caller) };
             case (#setAvailable _)           { CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or Prim.isController(caller) };
             case (#setWhiteList _)           { CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or Prim.isController(caller) };
+            case (#getTokenBalance _)        { CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or Prim.isController(caller) };
             // Anyone
             case (_)                            { true };
         }
     };
 
     // --------------------------- Version Control ------------------------------------
-    private var _version : Text = "3.7.4";
+    private var _version : Text = "3.7.5";
     public query func getVersion() : async Text { _version };
     // --------------------------- mistransfer recovery ------------------------------------
+    private let _MISTRANSFER_WINDOW_NS : Int = 60_000_000_000;
+    private let _MISTRANSFER_MAX_CALLS_PER_WINDOW : Nat = 10;
+    private let _MISTRANSFER_PRUNE_SIZE : Nat = 1000;
+    private var _mistransferCalls = HashMap.HashMap<Principal, (Int, Nat)>(0, Principal.equal, Principal.hash);
+    // Must be called before the first await so the count is committed even if a later call traps.
+    private func _takeMistransferQuota(caller : Principal) : Bool {
+        let now = Time.now();
+        let (windowStart, count) = switch (_mistransferCalls.get(caller)) {
+            case (?(start, n)) { if (now - start < _MISTRANSFER_WINDOW_NS) { (start, n) } else { (now, 0) } };
+            case (null) { (now, 0) };
+        };
+        if (count >= _MISTRANSFER_MAX_CALLS_PER_WINDOW) { return false; };
+        if (_mistransferCalls.size() >= _MISTRANSFER_PRUNE_SIZE) {
+            for ((principal, (start, _)) in Iter.toArray(_mistransferCalls.entries()).vals()) {
+                if (now - start >= _MISTRANSFER_WINDOW_NS) { _mistransferCalls.delete(principal); };
+            };
+        };
+        _mistransferCalls.put(caller, (windowStart, count + 1));
+        return true;
+    };
     public shared({caller}) func getMistransferBalance(token: Types.Token) : async Result.Result<Nat, Types.Error> {
         _assertAccessible(caller);
         if (Text.equal(token.address, _token0.address) or Text.equal(token.address, _token1.address)) return #err(#InternalError("Use deposit and withdraw instead"));
         if (not Text.equal(token.standard, "ICRC1")) return #err(#InternalError("Only ICRC-1 standard is supported"));
+        if (not _takeMistransferQuota(caller)) return #err(#InternalError("Too many mistransfer requests, please try again later"));
         if(not (await _trustAct.isCanisterTrusted(Principal.fromText(token.address)))) {
             return #err(#InternalError("Untrusted canister: " # token.address));
         };
@@ -3309,6 +3377,7 @@ shared (initMsg) actor class SwapPool(
         
         if (Text.equal(token.address, _token0.address) or Text.equal(token.address, _token1.address)) return #err(#InternalError("Use deposit and withdraw instead"));
         if (not Text.equal(token.standard, "ICRC1")) return #err(#InternalError("Only ICRC-1 standard is supported"));
+        if (not _takeMistransferQuota(caller)) return #err(#InternalError("Too many mistransfer requests, please try again later"));
         // validate if the canister is trusted.
         if(not (await _trustAct.isCanisterTrusted(Principal.fromText(token.address)))) {
             return #err(#InternalError("Untrusted canister: " # token.address));
@@ -3529,28 +3598,57 @@ shared (initMsg) actor class SwapPool(
         _jobService.active();
     };
     
-    private func _isPublicQuery(msg : Types.SwapPoolMsg) : Bool {
+    private func _isQueryMethod(msg : Types.SwapPoolMsg) : Bool {
         switch (msg) {
-            case (#metadata _) { true };
-            case (#getVersion _) { true };
-            case (#getPositions _) { true };
-            case (#getUserPositions _) { true };
-            case (#getUserPositionsByPrincipal _) { true };
-            case (#getUserPositionIdsByPrincipal _) { true };
-            case (#getUserPosition _) { true };
-            case (#getUserPositionWithTokenAmount _) { true };
-            case (#getTickInfos _) { true };
-            case (#getTicks _) { true };
-            case (#getTickBitmaps _) { true };
-            case (#quote _) { true };
-            case (#quoteForAll _) { true };
-            case (#getLimitOrders _) { true };
-            case (#getLimitOrderAvailabilityState _) { true };
-            case (#getInitArgs _) { true };
-            case (#getFeeGrowthGlobal _) { true };
+            case (#allTokenBalance _) { true };
+            case (#batchRefreshIncome _) { true };
+            case (#checkOwnerOfUserPosition _) { true };
+            case (#getAdmins _) { true };
             case (#getAvailabilityState _) { true };
             case (#getCachedTokenFee _) { true };
+            case (#getClaimLog _) { true };
+            case (#getDebugLog _) { true };
+            case (#getFailedLimitOrders _) { true };
+            case (#getFailedTransactions _) { true };
+            case (#getFeeGrowthGlobal _) { true };
+            case (#getInitArgs _) { true };
+            case (#getJobs _) { true };
+            case (#getLimitOrderAvailabilityState _) { true };
+            case (#getLimitOrderStack _) { true };
+            case (#getLimitOrders _) { true };
+            case (#getPendingSyncData _) { true };
+            case (#getPosition _) { true };
+            case (#getPositions _) { true };
+            case (#getSortedUserLimitOrders _) { true };
+            case (#getSwapRecordState _) { true };
+            case (#getTickBitmaps _) { true };
+            case (#getTickInfos _) { true };
+            case (#getTicks _) { true };
+            case (#getTokenAmountState _) { true };
+            case (#getTransactions _) { true };
+            case (#getUserByPositionId _) { true };
+            case (#getUserLimitOrders _) { true };
+            case (#getUserPosition _) { true };
+            case (#getUserPositionIds _) { true };
+            case (#getUserPositionIdsByPrincipal _) { true };
+            case (#getUserPositionWithTokenAmount _) { true };
+            case (#getUserPositions _) { true };
+            case (#getUserPositionsByPrincipal _) { true };
+            case (#getUserUnusedBalance _) { true };
+            case (#getUserWithdrawQueue _) { true };
+            case (#getVersion _) { true };
+            case (#getWithdrawQueueInfo _) { true };
             case (#icrc10_supported_standards _) { true };
+            case (#metadata _) { true };
+            case (#quote _) { true };
+            case (#quoteForAll _) { true };
+            case (#refreshIncome _) { true };
+            case (#sumTick _) { true };
+            case (_) { false };
+        };
+    };
+    private func _isAnonymousAllowed(msg : Types.SwapPoolMsg) : Bool {
+        switch (msg) {
             case (#icrc28_trusted_origins _) { true };
             case (_) { false };
         };
@@ -3560,7 +3658,11 @@ shared (initMsg) actor class SwapPool(
         caller : Principal;
         msg : Types.SwapPoolMsg;
     }) : Bool {
-        if (_isPublicQuery(msg)) {
+        // inspect only sees ingress update calls, so a query method arriving here would run replicated at the pool's expense.
+        if (_isQueryMethod(msg)) {
+            return CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or Prim.isController(caller);
+        };
+        if (_isAnonymousAllowed(msg)) {
             return _isAvailable(caller) and _hasPermission(msg, caller);
         };
         return _isAvailable(caller) and (not Principal.isAnonymous(caller)) and _hasPermission(msg, caller);
