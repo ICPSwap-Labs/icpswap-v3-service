@@ -19,7 +19,7 @@ shared (initMsg) actor class DeletedSwapPool(
     token1 : Types.Token,
 ) = this {
 
-    private stable var _controller: Principal = Principal.fromText("gnwl7-dayd7-7pyfd-xtmui-2nhua-ag4ry-a4pmo-3sbee-tkgqs-7ae3z-fqe");
+    private stable var _controller: Principal = Principal.fromText("zka7g-2bsmx-4redq-x27yl-cfyzq-sfmif-rkhaj-tpen5-z33x2-eiv4b-aqe");
     private stable var _feeReceiver: Principal = Principal.fromText("cbkxt-gaaaa-aaaag-qcs4a-cai");
     private stable var _cyclesReceiver: Principal = Principal.fromText("pb4qt-haaaa-aaaar-qal2q-cai");
 
