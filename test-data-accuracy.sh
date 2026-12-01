@@ -301,14 +301,45 @@ function decrease()
     dfx canister call PositionIndex removePoolId "(\"$poolId\")"
 }
 
+function natResult()
+{
+    echo "$1" | tr -d '\n' | sed -n 's/.*ok = \([0-9_]*\) : nat.*/\1/p' | sed 's/[^0-9]//g'
+}
+
+# Must run against the same pool state as the swap it is compared with.
+function checkQuote()
+{
+    quoted="$(natResult "$2")"
+    actual="$(natResult "$3")"
+    if [ -n "$quoted" ] && [ "$quoted" = "$actual" ]; then
+        pass "$1 quote matches amountOut ($actual)"
+    else
+        fail "$1 quote mismatch: quote=$2 actual=$3"
+    fi
+}
+
+function quoteOnly()
+{
+    result=`dfx canister call --query $poolId quote "(record { zeroForOne = $1; amountIn = \"$2\"; amountOutMinimum = \"0\"; })"`
+    quoted="$(natResult "$result")"
+    if [ "$quoted" = "$3" ]; then
+        pass "quote (zeroForOne=$1, amountIn=$2) = $3"
+    else
+        fail "quote (zeroForOne=$1, amountIn=$2): expected $3, got: $result"
+    fi
+}
+
 function swap()
 {
     deposit $1 $2
     if [[ "$1" =~ "$token0" ]]; then
+        quoteResult=`dfx canister call --query $poolId quote "(record { zeroForOne = true; amountIn = \"$3\"; amountOutMinimum = \"$4\"; })"`
         result=`dfx canister call $poolId swap "(record { zeroForOne = true; amountIn = \"$3\"; amountOutMinimum = \"$4\"; })"`
     else
+        quoteResult=`dfx canister call --query $poolId quote "(record { zeroForOne = false; amountIn = \"$3\"; amountOutMinimum = \"$4\"; })"`
         result=`dfx canister call $poolId swap "(record { zeroForOne = false; amountIn = \"$3\"; amountOutMinimum = \"$4\"; })"`
     fi
+    checkQuote "swap (amountIn=$3)" "$quoteResult" "$result"
 
     result=`dfx canister call $poolId getUserUnusedBalance "(principal \"$MINTER_PRINCIPAL\")"`
     withdrawAmount0=$(echo "$result" | sed -n 's/.*balance0 = \([0-9_]*\) : nat.*/\1/p' | sed 's/[^0-9]//g')
@@ -335,10 +366,13 @@ function swap()
 function oneStepSwap()
 {
     if [[ "$1" =~ "$token0" ]]; then
+        quoteResult=`dfx canister call --query $poolId quote "(record { zeroForOne = true; amountIn = \"$3\"; amountOutMinimum = \"$4\"; })"`
         result=`dfx canister call $poolId depositFromAndSwap "(record { zeroForOne = true; amountIn = \"$3\"; amountOutMinimum = \"$4\"; tokenInFee = $TRANS_FEE: nat; tokenOutFee = $TRANS_FEE: nat; })"`
     else
+        quoteResult=`dfx canister call --query $poolId quote "(record { zeroForOne = false; amountIn = \"$3\"; amountOutMinimum = \"$4\"; })"`
         result=`dfx canister call $poolId depositFromAndSwap "(record { zeroForOne = false; amountIn = \"$3\"; amountOutMinimum = \"$4\"; tokenInFee = $TRANS_FEE: nat; tokenOutFee = $TRANS_FEE: nat; })"`
     fi
+    checkQuote "oneStepSwap (amountIn=$3)" "$quoteResult" "$result"
 
     result=`dfx canister call $poolId getUserUnusedBalance "(principal \"$MINTER_PRINCIPAL\")"`
     withdrawAmount0=$(echo "$result" | sed -n 's/.*balance0 = \([0-9_]*\) : nat.*/\1/p' | sed 's/[^0-9]//g')
@@ -467,6 +501,10 @@ function testMintSwap()
 
     step_header 25 "Swap small (token1 -> token0)"
     swap $token1 3435320000 3435320000 91635 1250435266521266 104339 14604295697617397560526319750504 999999996889295605 944931843856954887
+
+    step_header 26 "Quote massive, both directions (no state change)"
+    quoteOnly true 1000000000000000000000000000000 54898415970050330
+    quoteOnly false 1000000000000000000000000000000 132
 };
 
 testMintSwap
