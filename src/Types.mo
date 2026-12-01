@@ -418,6 +418,7 @@ module {
         #depositAndSwap : () -> (args : DepositAndSwapArgs);
         #depositFrom : () -> (args : DepositArgs);
         #depositFromAndSwap : () -> (args : DepositAndSwapArgs);
+        #forceRestartJobs : () -> ();
         #getAdmins : () -> ();
         #getAvailabilityState : () -> ();
         #getCachedTokenFee : () -> ();
