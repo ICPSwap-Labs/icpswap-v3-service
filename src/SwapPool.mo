@@ -125,6 +125,8 @@ shared (initMsg) actor class SwapPool(
         Principal.fromText("3c2zg-cvcgp-luz2w-ju52z-yvpuw-rxzdb-ibih4-ppsli-6qj7a-wg5ch-oae"),
     ];
     private stable var _available : Bool = true;
+    // Independent of _available: upgrade flows toggle _available but never touch the mode.
+    private stable var _mode : Types.PoolMode = #WithdrawOnly;
     private stable var _whiteList : [Principal] = [];
     /// pool invariant metadatas.
     private stable var _token0 : Types.Token = PoolUtils.sort(token0, token1).0;
@@ -1455,7 +1457,31 @@ shared (initMsg) actor class SwapPool(
             };
         };
 
+        let resultAmount0 : Int = if (args.zeroForOne) {
+            SafeInt.Int256(amountIn).sub(SafeInt.Int256(state.amountSpecifiedRemaining)).val()
+        } else {
+            state.amountCalculated
+        };
+        let resultAmount1 : Int = if (args.zeroForOne) {
+            state.amountCalculated
+        } else {
+            SafeInt.Int256(amountIn).sub(SafeInt.Int256(state.amountSpecifiedRemaining)).val()
+        };
+
         if (effective) {
+            // _executeSwap only debits the caller's input when the output is > 0, so committing a
+            // zero-output swap would move price/tick/fee growth without charging anyone.
+            // Callers must roll this #err back (they do, via _rollback): putTick writes above
+            // have already mutated state.
+            let swapAmountOut : Nat = if (args.zeroForOne) {
+                if (resultAmount1 < 0) { IntUtils.toNat(-(resultAmount1), 256) } else { 0 }
+            } else {
+                if (resultAmount0 < 0) { IntUtils.toNat(-(resultAmount0), 256) } else { 0 }
+            };
+            if (swapAmountOut == 0) {
+                return #err("Swap output is zero");
+            };
+
             // update the price
             _sqrtPriceX96 := state.sqrtPriceX96;
             // update tick if it changed
@@ -1469,19 +1495,7 @@ shared (initMsg) actor class SwapPool(
                 _feeGrowthGlobal0X128 := state.feeGrowthGlobalX128;
             } else { _feeGrowthGlobal1X128 := state.feeGrowthGlobalX128 };
         };
-        return #ok(
-            if (args.zeroForOne) {
-                {
-                    amount0 = SafeInt.Int256(amountIn).sub(SafeInt.Int256(state.amountSpecifiedRemaining)).val();
-                    amount1 = state.amountCalculated;
-                }
-            } else {
-                {
-                    amount0 = state.amountCalculated;
-                    amount1 = SafeInt.Int256(amountIn).sub(SafeInt.Int256(state.amountSpecifiedRemaining)).val();
-                }
-            }
-        );
+        return #ok({ amount0 = resultAmount0; amount1 = resultAmount1 });
     };
 
     private func _executeSwap(args: Types.SwapArgs, caller: Principal, swapResult: { amount0: Int; amount1: Int }) : Nat {
@@ -1655,6 +1669,7 @@ shared (initMsg) actor class SwapPool(
     public shared ({ caller }) func depositFrom(args : Types.DepositArgs) : async Result.Result<Nat, Types.Error> {
         _assertAccessible(caller);
         _assertNotAnonymous(caller);
+        if (not _isTradingAllowed(caller)) { return #err(_withdrawOnlyError()); };
 
         let tokenInfo = switch (_validateAndSelectToken(args.token, args.fee)) { case (#ok(info)) { info }; case (#err(e)) { return #err(e); }; };
         let token = tokenInfo.token;
@@ -1734,6 +1749,7 @@ shared (initMsg) actor class SwapPool(
     public shared ({ caller }) func depositAllAndMint(args : Types.DepositAndMintArgs) : async Result.Result<Nat, Types.Error> {
         _assertAccessible(caller);
         _checkAdminPermission(caller);
+        if (not _isTradingAllowed(caller)) { return #err(_withdrawOnlyError()); };
         if (not _checkUserPositionLimit()) {
             return #err(#InternalError("Number of user position exceeds limit"));
         };
@@ -1862,6 +1878,7 @@ shared (initMsg) actor class SwapPool(
     public shared({ caller }) func depositFromAndSwap(args: Types.DepositAndSwapArgs) : async Result.Result<Nat, Types.Error> {
         _assertAccessible(caller);
         _assertNotAnonymous(caller);
+        if (not _isTradingAllowed(caller)) { return #err(_withdrawOnlyError()); };
 
         let (fee0, fee1) = (_token0Fee, _token1Fee);
         let (tokenIn, tokenInWithPrincipal, tokenInAct, feeIn, tokenOut, tokenOutWithPrincipal,feeOut) = if (args.zeroForOne) {
@@ -1937,6 +1954,7 @@ shared (initMsg) actor class SwapPool(
     public shared({ caller }) func depositAndSwap(args: Types.DepositAndSwapArgs) : async Result.Result<Nat, Types.Error> {
         _assertAccessible(caller);
         _assertNotAnonymous(caller);
+        if (not _isTradingAllowed(caller)) { return #err(_withdrawOnlyError()); };
 
         let (fee0, fee1) = (_token0Fee, _token1Fee);
         let (tokenIn, tokenInWithPrincipal, tokenInAct, feeIn, tokenOut, tokenOutWithPrincipal,feeOut) = if (args.zeroForOne) {
@@ -2018,6 +2036,7 @@ shared (initMsg) actor class SwapPool(
     public shared (msg) func mint(args : Types.MintArgs) : async Result.Result<Nat, Types.Error> {
         _assertAccessible(msg.caller);
         _assertNotAnonymous(msg.caller);
+        if (not _isTradingAllowed(msg.caller)) { return #err(_withdrawOnlyError()); };
 
         if (not _checkUserPositionLimit()) { return #err(#InternalError("Number of user position exceeds limit")); };
         var amount0Desired = SafeUint.Uint256(TextUtils.toNat(args.amount0Desired));
@@ -2103,6 +2122,7 @@ shared (initMsg) actor class SwapPool(
     public shared (msg) func addLimitOrder(args : Types.LimitOrderArgs) : async Result.Result<Bool, Types.Error> {
         _assertAccessible(msg.caller);
         _assertNotAnonymous(msg.caller);
+        if (not _isTradingAllowed(msg.caller)) { return #err(_withdrawOnlyError()); };
 
         if (not _isLimitOrderAvailable) { return #err(#InternalError("Limit order is not available")); };
         if (not _positionTickService.checkUserPositionIdByOwner(PrincipalUtils.toAddress(msg.caller), args.positionId)) {
@@ -2228,6 +2248,7 @@ shared (initMsg) actor class SwapPool(
     public shared (msg) func increaseLiquidity(args : Types.IncreaseLiquidityArgs) : async Result.Result<Nat, Types.Error> {
         _assertAccessible(msg.caller);
         _assertNotAnonymous(msg.caller);
+        if (not _isTradingAllowed(msg.caller)) { return #err(_withdrawOnlyError()); };
 
         if (not _positionTickService.checkUserPositionIdByOwner(PrincipalUtils.toAddress(msg.caller), args.positionId)) {
             return #err(#InternalError("Check operator failed"));
@@ -2420,6 +2441,7 @@ shared (initMsg) actor class SwapPool(
     public shared (msg) func swap(args : Types.SwapArgs) : async Result.Result<Nat, Types.Error> {
         _assertAccessible(msg.caller);
         _assertNotAnonymous(msg.caller);
+        if (not _isTradingAllowed(msg.caller)) { return #err(_withdrawOnlyError()); };
 
         let (tokenInWithPrincipal, tokenOutWithPrincipal) = if (args.zeroForOne) { 
             (_getToken0WithPrincipal(), _getToken1WithPrincipal()) 
@@ -2794,10 +2816,12 @@ shared (initMsg) actor class SwapPool(
     };
 
     public query (msg) func quote(args : Types.SwapArgs) : async Result.Result<Nat, Types.Error> {
+        if (not _isTradingAllowed(msg.caller)) { return #err(_withdrawOnlyError()); };
         return _preSwap(args, msg.caller);
     };
 
     public query (msg) func quoteForAll(args : Types.SwapArgs) : async Result.Result<Nat, Types.Error> {
+        if (not _isTradingAllowed(msg.caller)) { return #err(_withdrawOnlyError()); };
         return _preSwapForAll(args, msg.caller);
     };
 
@@ -3302,15 +3326,28 @@ shared (initMsg) actor class SwapPool(
             whiteList = _whiteList;
         };
     };
+    public shared (msg) func setMode(mode : Types.PoolMode) : async () {
+        _assertAccessible(msg.caller);
+        _checkAdminPermission(msg.caller);
+        _mode := mode;
+    };
+    public query func getMode() : async Types.PoolMode { _mode };
+    private func _isPrivileged(caller: Principal) : Bool {
+        CollectionUtils.arrayContains<Principal>(_whiteList, caller, Principal.equal)
+            or CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal)
+            or Prim.isController(caller)
+    };
     // Note: Controllers and admins bypass the _available flag. This is by design —
     // controllers need access during upgrades/maintenance when the pool is paused.
-    private func _isAvailable(caller: Principal) : Bool {
-        if (_available) { return true; };
-        if (CollectionUtils.arrayContains<Principal>(_whiteList, caller, Principal.equal)) { return true; };
-        if (CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal)) { return true; };
-        if (Prim.isController(caller)) { return true; };
-        return false;
+    private func _isAvailable(caller: Principal) : Bool { _available or _isPrivileged(caller) };
+    // Opening/adding positions and swapping. Privileged callers bypass #WithdrawOnly, as they bypass _available.
+    private func _isTradingAllowed(caller: Principal) : Bool {
+        switch (_mode) {
+            case (#Normal) { true };
+            case (#WithdrawOnly) { _isPrivileged(caller) };
+        };
     };
+    private func _withdrawOnlyError() : Types.Error { #InternalError("Pool is in withdraw-only mode") };
     private func _checkControllerPermission(caller: Principal) {
         assert(Prim.isController(caller));
     };
@@ -3329,6 +3366,7 @@ shared (initMsg) actor class SwapPool(
             case (#deleteSyncedData _)       { CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or Prim.isController(caller) };
             case (#depositAllAndMint _)      { CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or Prim.isController(caller) };
             case (#setAvailable _)           { CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or Prim.isController(caller) };
+            case (#setMode _)                { CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or Prim.isController(caller) };
             case (#setWhiteList _)           { CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or Prim.isController(caller) };
             case (#getTokenBalance _)        { CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or Prim.isController(caller) };
             // Anyone
@@ -3337,7 +3375,7 @@ shared (initMsg) actor class SwapPool(
     };
 
     // --------------------------- Version Control ------------------------------------
-    private var _version : Text = "3.7.5";
+    private var _version : Text = "3.7.6";
     public query func getVersion() : async Text { _version };
     // --------------------------- mistransfer recovery ------------------------------------
     private let _MISTRANSFER_WINDOW_NS : Int = 60_000_000_000;
@@ -3616,6 +3654,7 @@ shared (initMsg) actor class SwapPool(
             case (#getLimitOrderAvailabilityState _) { true };
             case (#getLimitOrderStack _) { true };
             case (#getLimitOrders _) { true };
+            case (#getMode _) { true };
             case (#getPendingSyncData _) { true };
             case (#getPosition _) { true };
             case (#getPositions _) { true };
@@ -3653,6 +3692,21 @@ shared (initMsg) actor class SwapPool(
             case (_) { false };
         };
     };
+    // Methods blocked in #WithdrawOnly. inspect only covers ingress, so each of these also checks
+    // _isTradingAllowed itself to cover inter-canister callers.
+    private func _isTradingMethod(msg : Types.SwapPoolMsg) : Bool {
+        switch (msg) {
+            case (#addLimitOrder _) { true };
+            case (#depositAllAndMint _) { true };
+            case (#depositAndSwap _) { true };
+            case (#depositFrom _) { true };
+            case (#depositFromAndSwap _) { true };
+            case (#increaseLiquidity _) { true };
+            case (#mint _) { true };
+            case (#swap _) { true };
+            case (_) { false };
+        };
+    };
     system func inspect({
         arg : Blob;
         caller : Principal;
@@ -3662,6 +3716,7 @@ shared (initMsg) actor class SwapPool(
         if (_isQueryMethod(msg)) {
             return CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or Prim.isController(caller);
         };
+        if (_isTradingMethod(msg) and not _isTradingAllowed(caller)) { return false; };
         if (_isAnonymousAllowed(msg)) {
             return _isAvailable(caller) and _hasPermission(msg, caller);
         };
