@@ -48,6 +48,10 @@ module {
         maxLiquidityPerTick : Nat;
         nextPositionId : Nat;
     };
+    public type PoolMode = {
+        #Normal;
+        #WithdrawOnly;
+    };
     public type PoolData = {
         key : Text;
         token0 : Token;
@@ -434,6 +438,7 @@ module {
         #getLimitOrderStack : () -> ();
         #getLimitOrders : () -> ();
         #getMistransferBalance : () -> (token : Token);
+        #getMode : () -> ();
         #getPosition : () -> (args : GetPositionArgs);
         #getPositions : () -> (offset : Nat, limit : Nat);
         #getSortedUserLimitOrders : () -> (user : Principal);
@@ -477,6 +482,7 @@ module {
         #setAvailable : () -> (available : Bool);
         #setIcrc28TrustedOrigins : () -> (origins : [Text]);
         #setLimitOrderAvailable : () -> (available : Bool);
+        #setMode : () -> (mode : PoolMode);
         // #setTokenAmountState : () -> (token0Amount : Nat, token1Amount : Nat);
         #setWhiteList : () -> (whiteList : [Principal]);
         #stopJobs : () -> (names : [Text]);
