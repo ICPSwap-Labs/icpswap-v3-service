@@ -204,6 +204,7 @@ if [ ! -f "./upload-pool-wasm.sh" ]; then
 fi
 chmod +x ./upload-pool-wasm.sh
 sh ./upload-pool-wasm.sh
+dfx canister call SwapFactory setCreatePoolEnabled "(true)"
 
 if [[ "$dipAId" < "$dipBId" ]]; then
     token0="$dipAId"
@@ -909,10 +910,54 @@ function testZeroOutputExploits()
     fi
 }
 
+# ================= Factory: pool creation switch =================
+function passcodeBalance() { dfx canister call --query PasscodeManager balanceOf "(principal \"$MINTER_PRINCIPAL\")" | grep -oE '[0-9_]+' | head -1 | tr -d '_'; }
+function testCreatePoolSwitch()
+{
+    section_header "Factory: pool creation switch"
+    r=`dfx canister call --query SwapFactory getCreatePoolEnabled 2>&1`
+    if echo "$r" | grep -q "true"; then pass "creation enabled by setup"; else fail "creation not enabled after setup: $r"; fi
+
+    # Buy a passcode while enabled, so we can check it is still refundable after disabling.
+    dfx canister call ICRC2 icrc2_approve "(record{amount=1000000000000;created_at_time=null;expected_allowance=null;expires_at=null;fee=null;from_subaccount=null;memo=null;spender=record {owner= principal \"$(dfx canister id PasscodeManager)\";subaccount=null;}})" > /dev/null
+    dfx canister call PasscodeManager depositFrom "(record {amount=200000000;fee=0;})" > /dev/null
+    balStart=`passcodeBalance`
+    r=`dfx canister call PasscodeManager requestPasscode "(principal \"$dipBId\", principal \"$dipCId\", 3000)" 2>&1`
+    expectOk "passcode bought while creation is enabled" "$r"
+
+    dfx canister call SwapFactory setCreatePoolEnabled "(false)" > /dev/null
+    r=`dfx canister call --query SwapFactory getCreatePoolEnabled 2>&1`
+    if echo "$r" | grep -q "false"; then pass "admin disabled creation"; else fail "creation still enabled: $r"; fi
+
+    balBefore=`passcodeBalance`
+    r=`dfx canister call PasscodeManager requestPasscode "(principal \"$dipBId\", principal \"$dipCId\", 500)" 2>&1`
+    if echo "$r" | grep -q "Pool creation is disabled"; then pass "new passcode refused while disabled"; else fail "passcode not refused: $r"; fi
+    balAfter=`passcodeBalance`
+    if [ -n "$balAfter" ] && [ "$balAfter" = "$balBefore" ]; then pass "refused passcode price refunded ($balAfter)"; else fail "passcode price not refunded: $balBefore -> $balAfter"; fi
+
+    r=`dfx canister call SwapFactory createPool "(record {subnet = opt \"mainnet\"; token0 = record {address = \"$dipBId\"; standard = \"DIP20\";}; token1 = record {address = \"$dipCId\"; standard = \"DIP20\";}; fee = 3000; sqrtPriceX96 = \"79228162514264337593543950336\"})" 2>&1`
+    expectBlocked "createPool while disabled" "$r"
+
+    r=`dfx canister call PasscodeManager destoryPasscode "(principal \"$dipBId\", principal \"$dipCId\", 3000)" 2>&1`
+    expectOk "existing passcode can still be destroyed" "$r"
+    balEnd=`passcodeBalance`
+    if [ -n "$balEnd" ] && [ "$balEnd" = "$balStart" ]; then pass "destroyed passcode refunded ($balEnd)"; else fail "destroyed passcode not refunded: $balStart -> $balEnd"; fi
+
+    OUTSIDER_ROOT=`mktemp -d`
+    r=`DFX_CONFIG_ROOT="$OUTSIDER_ROOT" dfx canister call SwapFactory setCreatePoolEnabled "(true)" 2>&1`
+    expectBlocked "non-admin setCreatePoolEnabled" "$r"
+    rm -rf "$OUTSIDER_ROOT"
+
+    dfx canister call SwapFactory setCreatePoolEnabled "(true)" > /dev/null
+    r=`dfx canister call --query SwapFactory getCreatePoolEnabled 2>&1`
+    if echo "$r" | grep -q "true"; then pass "admin re-enabled creation"; else fail "creation not re-enabled: $r"; fi
+}
+
+testCreatePoolSwitch
 # Set SKIP_REGRESSION=1 to skip the 26-step accuracy suite, SKIP_MODE=1 to skip the withdraw-only suite.
 if [ "${SKIP_REGRESSION:-0}" != "1" ]; then testMintSwap; fi
 if [ "${SKIP_MODE:-0}" != "1" ]; then
-    testZeroOutputSwapRejected
+testZeroOutputSwapRejected
     testWithdrawOnlyMode
 fi
 testZeroOutputExploits
