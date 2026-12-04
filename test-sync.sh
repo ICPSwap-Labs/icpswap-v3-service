@@ -209,6 +209,7 @@ if [ ! -f "./upload-pool-wasm.sh" ]; then
 fi
 chmod +x ./upload-pool-wasm.sh
 sh ./upload-pool-wasm.sh
+dfx canister call SwapFactory setCreatePoolEnabled "(true)"
 
 # ========================= Helper Functions =========================
 

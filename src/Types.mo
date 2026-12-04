@@ -525,6 +525,7 @@ module {
         #deletePasscode : () -> (principal : Principal, passcode : Passcode);
         #getActiveWasm : () -> ();
         #getAdmins : () -> ();
+        #getCreatePoolEnabled : () -> ();
         #getCreatePoolRecords : () -> ();
         #getCreatePoolRecordsByCaller : () -> (caller : Principal);
         #getCurrentUpgradeTask : () -> ();
@@ -554,6 +555,7 @@ module {
         #removePoolInstallerValidate : () -> (canisterId : Principal);
         #retryAllFailedUpgrades : () -> ();
         #setAdmins : () -> (admins : [Principal]);
+        #setCreatePoolEnabled : () -> (enabled : Bool);
         #setIcrc28TrustedOrigins : () -> (origins : [Text]);
         #setInstallerModuleHash : () -> (moduleHash : Blob);
         #setInstallerModuleHashValidate : () -> (moduleHash : Blob);
