@@ -1642,6 +1642,7 @@ shared (initMsg) actor class SwapPool(
     public shared ({ caller }) func deposit(args : Types.DepositArgs) : async Result.Result<Nat, Types.Error> {
         _assertAccessible(caller);
         _assertNotAnonymous(caller);
+        if (not _isTradingAllowed(caller)) { return #err(_withdrawOnlyError()); };
 
         let tokenInfo = switch (_validateAndSelectToken(args.token, args.fee)) { case (#ok(info)) { info }; case (#err(e)) { return #err(e); }; };
         let token = tokenInfo.token;
@@ -3375,7 +3376,7 @@ shared (initMsg) actor class SwapPool(
     };
 
     // --------------------------- Version Control ------------------------------------
-    private var _version : Text = "3.7.6";
+    private var _version : Text = "3.7.7";
     public query func getVersion() : async Text { _version };
     // --------------------------- mistransfer recovery ------------------------------------
     private let _MISTRANSFER_WINDOW_NS : Int = 60_000_000_000;
@@ -3697,6 +3698,7 @@ shared (initMsg) actor class SwapPool(
     private func _isTradingMethod(msg : Types.SwapPoolMsg) : Bool {
         switch (msg) {
             case (#addLimitOrder _) { true };
+            case (#deposit _) { true };
             case (#depositAllAndMint _) { true };
             case (#depositAndSwap _) { true };
             case (#depositFrom _) { true };

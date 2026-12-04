@@ -666,6 +666,8 @@ function testWithdrawOnlyMode()
     expectMode "new pool default" "WithdrawOnly"
 
     section_header "Mode: WithdrawOnly blocks a regular user (ingress)"
+    r=`udfx canister call $poolId deposit "(record { token = \"$token0\"; amount = 10000000000: nat; fee = 0: nat; })" 2>&1`
+    expectBlocked "user deposit" "$r"
     r=`udfx canister call $poolId depositFrom "(record { token = \"$token0\"; amount = 10000000000: nat; fee = 0: nat; })" 2>&1`
     expectBlocked "user depositFrom" "$r"
     r=`udfx canister call $poolId mint "(record { token0 = \"$token0\"; token1 = \"$token1\"; fee = 10000: nat; tickLower = -23000: int; tickUpper = 46000: int; amount0Desired = \"1000\"; amount1Desired = \"1000\"; })" 2>&1`
