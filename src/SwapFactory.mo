@@ -87,8 +87,11 @@ shared (initMsg) actor class SwapFactory(
     private stable var _isWasmActive = false;
     private stable var _activeWasmBlob = Blob.fromArray([]);
     private var _wasmManager = WasmManager.Service(_activeWasmBlob);
+    // Separate from _isWasmActive: setUpgradePoolList also requires that flag, and activateWasm resets it to true.
+    private stable var _createPoolEnabled : Bool = false;
 
     public shared (msg) func createPool(args : Types.CreatePoolArgs) : async Result.Result<Types.PoolData, Types.Error> {
+        if (not _createPoolEnabled) { return #err(#InternalError("Pool creation is disabled")); };
         if (not _isWasmActive) { return #err(#InternalError("Wasm of SwapPool is not ready yet, please contact the administrator.")); };
         if (not _validatePasscode(msg.caller, args)) { return #err(#InternalError("Please pay the fee for creating SwapPool.")); };
         if (Text.equal(args.token0.address, args.token1.address)) { return #err(#InternalError("Can not use the same token")); };
@@ -171,6 +174,8 @@ shared (initMsg) actor class SwapFactory(
 
     public shared (msg) func addPasscode(principal: Principal, passcode: Types.Passcode): async Result.Result<(), Types.Error> {
         assert(Principal.equal(passcodeManagerCid, msg.caller));
+        // PasscodeManager refunds the passcode price when this returns #err.
+        if (not _createPoolEnabled) { return #err(#InternalError("Pool creation is disabled")); };
         switch (_principalPasscodeMap.get(principal)) {
             case (?passcodes) {
                 var passcodeList : List.List<Types.Passcode> = List.fromArray(passcodes);
@@ -1089,6 +1094,13 @@ shared (initMsg) actor class SwapFactory(
         _isWasmActive := isActive;
     };
 
+    public shared (msg) func setCreatePoolEnabled(enabled : Bool) : async () {
+        _checkAdminPermission(msg.caller);
+        _createPoolEnabled := enabled;
+    };
+
+    public query func getCreatePoolEnabled() : async Bool { _createPoolEnabled };
+
     public shared (msg) func clearChunks() : async () {
         _checkAdminPermission(msg.caller);
         _wasmManager.clearChunks();
@@ -1132,7 +1144,7 @@ shared (initMsg) actor class SwapFactory(
     };
 
     // --------------------------- Version Control      -------------------------------
-    private var _version : Text = "3.7.0";
+    private var _version : Text = "3.7.1";
     public query func getVersion() : async Text { _version };
     
     system func preupgrade() {
@@ -1179,6 +1191,9 @@ shared (initMsg) actor class SwapFactory(
             case (#uploadWasmChunk _)                    { CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or _hasPermission(caller) };
             case (#combineWasmChunks _)                  { CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or _hasPermission(caller) };
             case (#activateWasm _)                       { CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or _hasPermission(caller) };
+            case (#setCreatePoolEnabled _)               { CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or _hasPermission(caller) };
+            // Anyone, while pool creation is enabled
+            case (#createPool _)                         { _createPoolEnabled };
             // Anyone
             case (_)                                     { true };
         };

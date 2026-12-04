@@ -180,6 +180,7 @@ if [ ! -f "./upload-pool-wasm.sh" ]; then
 fi
 chmod +x ./upload-pool-wasm.sh
 sh ./upload-pool-wasm.sh
+dfx canister call SwapFactory setCreatePoolEnabled "(true)"
 
 testAccount=`dfx canister call Test getAccount "(principal \"$testId\")" | sed 's/[()]//g' | sed 's/"//g'`
 currentAccount=`dfx canister call Test getAccount "(principal \"$MINTER_PRINCIPAL\")" | sed 's/[()]//g' | sed 's/"//g'`
