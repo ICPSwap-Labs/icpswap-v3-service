@@ -768,6 +768,10 @@ function testWithdrawOnlyMode()
     if echo "$r" | grep -qE "balance0 = 0 : nat" && echo "$r" | grep -qE "balance1 = 0 : nat"; then pass "user unused balance fully withdrawn"; else fail "user still has unused balance: $r"; fi
     r=`dfx canister call --query $poolId getUserPositionsByPrincipal "(principal \"$USER_PRINCIPAL\")"`
     if echo "$r" | grep -qE "ok = vec \{\}"; then pass "user has no positions left"; else fail "user still has positions: $r"; fi
+    for q in getUserPosition refreshIncome; do
+        r=`dfx canister call --query $poolId $q "($posA: nat)" 2>&1`
+        if echo "$r" | grep -q "is closed or does not exist"; then pass "$q on closed position reports closed"; else fail "$q on closed position: $r"; fi
+    done
     w0After=`dfx canister call --query $token0 balanceOf "(principal \"$USER_PRINCIPAL\")" | grep -oE '[0-9_]+' | head -1 | tr -d '_'`
     w1After=`dfx canister call --query $token1 balanceOf "(principal \"$USER_PRINCIPAL\")" | grep -oE '[0-9_]+' | head -1 | tr -d '_'`
     echo "  user wallet token0: $w0Before -> $w0After, token1: $w1Before -> $w1After"
