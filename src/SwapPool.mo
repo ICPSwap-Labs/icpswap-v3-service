@@ -2827,6 +2827,7 @@ shared (initMsg) actor class SwapPool(
     };
 
     public query func refreshIncome(positionId : Nat) : async Result.Result<{ tokensOwed0 : Nat; tokensOwed1 : Nat }, Types.Error> {
+        if (not _userPositionExists(positionId)) { return #err(_positionClosedError(positionId)); };
         let result = switch (_refreshIncome(positionId)) {
             case (#ok(result)) { result };
             case (#err(code)) { throw Error.reject(code) };
@@ -3151,7 +3152,17 @@ shared (initMsg) actor class SwapPool(
         #ok(metadata);
     };
 
+    // Fully decreased positions are removed from storage, so an unknown id is reported as closed rather than
+    // falling through to _refreshIncome with zeroed ticks ("illegal ticks").
+    private func _userPositionExists(positionId : Nat) : Bool {
+        Option.isSome(_positionTickService.getUserPositions().get(positionId))
+    };
+    private func _positionClosedError(positionId : Nat) : Types.Error {
+        #InternalError("Position " # Nat.toText(positionId) # " is closed or does not exist")
+    };
+
     public query func getUserPosition(positionId : Nat) : async Result.Result<Types.UserPositionInfo, Types.Error> {
+        if (not _userPositionExists(positionId)) { return #err(_positionClosedError(positionId)); };
         let refreshResult = switch (_refreshIncome(positionId)) {
             case (#ok(result)) { result };
             case (#err(code)) { throw Error.reject(code) };
@@ -3376,7 +3387,7 @@ shared (initMsg) actor class SwapPool(
     };
 
     // --------------------------- Version Control ------------------------------------
-    private var _version : Text = "3.7.7";
+    private var _version : Text = "3.7.8";
     public query func getVersion() : async Text { _version };
     // --------------------------- mistransfer recovery ------------------------------------
     private let _MISTRANSFER_WINDOW_NS : Int = 60_000_000_000;
