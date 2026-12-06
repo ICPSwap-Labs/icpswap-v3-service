@@ -149,6 +149,21 @@ shared (initMsg) actor class SwapFeeReceiver(
         #fixed : Nat;
     };
 
+    // A withdraw-only pool rejects deposit, so tokens sent to its subaccount would be stranded there.
+    // Pools older than the mode switch do not export getMode and are always tradable.
+    private func _checkPoolTradable(poolAct : Types.SwapPoolActor) : async Result.Result<(), Text> {
+        try {
+            switch (await poolAct.getMode()) {
+                case (#Normal) { #ok(()) };
+                case (#WithdrawOnly) { #err("pool is in withdraw-only mode") };
+            };
+        } catch (e) {
+            let msg = Error.message(e);
+            if (Text.contains(msg, #text "has no") and Text.contains(msg, #text "'getMode'")) { return #ok(()) };
+            #err("getMode failed: " # msg);
+        };
+    };
+
     // Returns the amountOutMinimum to use for swapping `amountIn`, or an error when the swap must be skipped.
     private func _resolveAmountOutMinimum(mode : MinOutMode, poolData : Types.PoolData, poolAct : Types.SwapPoolActor, zeroForOne : Bool, amountIn : Nat) : async Result.Result<Nat, Text> {
         let ref = switch (mode) {
@@ -558,6 +573,14 @@ shared (initMsg) actor class SwapFeeReceiver(
             var tokenAct : TokenAdapterTypes.TokenAdapter = TokenFactory.getAdapter(token.address, token.standard);
             var poolId = poolData.canisterId;
             var poolAct = actor (Principal.toText(poolId)) : Types.SwapPoolActor;
+            switch (await _checkPoolTradable(poolAct)) {
+                case (#ok(_)) {};
+                case (#err(msg)) {
+                    _addTokenSwapLog(token, 0, 0, "Skip: " # msg, "poolMode", ?poolId);
+                    _releaseLock();
+                    return;
+                };
+            };
             // Calculate amounts before external calls
             var transferedAmount = balance - fee;
             let expectedDepositAmount : Nat = transferedAmount - fee;
@@ -656,6 +679,14 @@ shared (initMsg) actor class SwapFeeReceiver(
             var tokenInAct : TokenAdapterTypes.TokenAdapter = TokenFactory.getAdapter(tokenIn.address, tokenIn.standard);
             var poolId = poolData.canisterId;
             var poolAct = actor (Principal.toText(poolId)) : Types.SwapPoolActor;
+            switch (await _checkPoolTradable(poolAct)) {
+                case (#ok(_)) {};
+                case (#err(msg)) {
+                    _addTokenSwapLog(tokenIn, 0, 0, "Skip: " # msg, "poolMode", ?poolId);
+                    _releaseLock();
+                    return;
+                };
+            };
             let zeroForOne = if (Functions.tokenEqual(tokenOut, poolData.token0)) { false } else { true };
             let quotedAmountOutMinimum = switch (await _resolveAmountOutMinimum(minOutMode, poolData, poolAct, zeroForOne, depositAmount)) {
                 case (#ok(amount)) { amount };

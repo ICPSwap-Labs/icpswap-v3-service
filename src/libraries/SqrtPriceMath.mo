@@ -132,10 +132,10 @@ module SqrtPriceMath {
         var numerator1: SafeUint.Uint256 = SafeUint.Uint256(liquidity.val()).bitshiftLeft(FixedPoint96.RESOLUTION);
         var numerator2: SafeUint.Uint256 = SafeUint.Uint256(sqrtRatioBX96.val()).sub(SafeUint.Uint256(sqrtRatioAX96.val()));
 
-        if(_sqrtRatioAX96.val() <= 0){ return #err("SqrtPriceMath getAmount0DeltaNat illegal args"); };
+        if(sqrtRatioAX96.val() <= 0){ return #err("SqrtPriceMath getAmount0DeltaNat illegal args"); };
 
         if (roundUp){
-            var tempResult = switch (FullMath.mulDivRoundingUp(numerator1, numerator2, SafeUint.Uint256(_sqrtRatioBX96.val()))) {
+            var tempResult = switch (FullMath.mulDivRoundingUp(numerator1, numerator2, SafeUint.Uint256(sqrtRatioBX96.val()))) {
                 case (#ok(result)) { result; };
                 case (#err(code)) { return #err("SqrtPriceMath getAmount0DeltaNat FullMath.mulDivRoundingUp failed: " # debug_show(code)); };
             };
@@ -144,8 +144,8 @@ module SqrtPriceMath {
                 SafeUint.Uint256(sqrtRatioAX96.val())
             ));
         };
-        let md: SafeUint.Uint256 = SafeUint.Uint256(FullMath.mulDiv(numerator1, numerator2, SafeUint.Uint256(_sqrtRatioBX96.val())));
-        return #ok(md.div(_sqrtRatioAX96).val());
+        let md: SafeUint.Uint256 = SafeUint.Uint256(FullMath.mulDiv(numerator1, numerator2, SafeUint.Uint256(sqrtRatioBX96.val())));
+        return #ok(md.div(sqrtRatioAX96).val());
     };
 
     public func getAmount1DeltaNat(
