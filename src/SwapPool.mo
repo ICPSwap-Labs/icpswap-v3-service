@@ -3424,6 +3424,7 @@ shared (initMsg) actor class SwapPool(
     public shared({caller}) func withdrawMistransferBalance(token: Types.Token) : async Result.Result<Nat, Types.Error> {
         _assertAccessible(caller);
         _assertNotAnonymous(caller);
+        if (not _isTradingAllowed(caller)) { return #err(_withdrawOnlyError()); };
         
         if (Text.equal(token.address, _token0.address) or Text.equal(token.address, _token1.address)) return #err(#InternalError("Use deposit and withdraw instead"));
         if (not Text.equal(token.standard, "ICRC1")) return #err(#InternalError("Only ICRC-1 standard is supported"));
@@ -3717,6 +3718,7 @@ shared (initMsg) actor class SwapPool(
             case (#increaseLiquidity _) { true };
             case (#mint _) { true };
             case (#swap _) { true };
+            case (#withdrawMistransferBalance _) { true };
             case (_) { false };
         };
     };

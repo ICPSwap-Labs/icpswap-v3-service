@@ -627,6 +627,7 @@ module {
         withdraw : shared (WithdrawArgs) -> async Result.Result<Nat, Error>;
         getTransferLogs : query () -> async Result.Result<[TransferLog], Error>;
         getAvailabilityState : query () -> async { available : Bool; whiteList : [Principal]; };
+        getMode : query () -> async PoolMode;
         deposit : shared (DepositArgs) -> async Result.Result<Nat, Error>;
         depositFrom : shared (DepositArgs) -> async Result.Result<Nat, Error>;
         swap : shared (SwapArgs) -> async Result.Result<Nat, Error>;
