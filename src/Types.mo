@@ -425,6 +425,7 @@ module {
         #forceRestartJobs : () -> ();
         #getAdmins : () -> ();
         #getAvailabilityState : () -> ();
+        #getBlacklist : () -> ();
         #getCachedTokenFee : () -> ();
         #getClaimLog : () -> ();
         #getCycleInfo : () -> ();
@@ -432,6 +433,7 @@ module {
         #getFailedLimitOrders : () -> ();
         #getFailedTransactions : () -> ();
         #getFeeGrowthGlobal : () -> ();
+        #getHeldWithdraws : () -> ();
         #getInitArgs : () -> ();
         #getJobs : () -> ();
         #getLimitOrderAvailabilityState : () -> ();
@@ -480,6 +482,7 @@ module {
         #restartWithdrawQueueProcessing : () -> (force : Bool);
         #setAdmins : () -> (admins : [Principal]);
         #setAvailable : () -> (available : Bool);
+        #setBlacklist : () -> (add : [Principal], remove : [Principal]);
         #setIcrc28TrustedOrigins : () -> (origins : [Text]);
         #setLimitOrderAvailable : () -> (available : Bool);
         #setMode : () -> (mode : PoolMode);

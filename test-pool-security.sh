@@ -957,6 +957,167 @@ function testCreatePoolSwitch()
     if echo "$r" | grep -q "true"; then pass "admin re-enabled creation"; else fail "creation not re-enabled: $r"; fi
 }
 
+# ================= Blacklist =================
+# Blacklisted ingress is refused by `inspect`; blacklisted inter-canister callers trap on the assert in
+# _assertAccessible; calls that move a blacklisted principal's funds on its behalf return a "blacklisted" error.
+function expectRefused() { if echo "$2" | grep -qiE "inspect_message explicitly refused|assertion failed|blacklisted"; then pass "$1 blocked"; else fail "$1 NOT blocked: $2"; fi; }
+function expectBlacklistErr() { if echo "$2" | grep -qi "blacklisted"; then pass "$1 returns blacklisted error"; else fail "$1: expected blacklisted error, got: $2"; fi; }
+function positionLiquidity() { metaField liquidity "$(dfx canister call --query $poolId getUserPosition "($1: nat)" 2>&1)"; }
+function queueSize() { dfx canister call --query $poolId getWithdrawQueueInfo | grep -oE 'queueSize = [0-9_]+' | sed -E 's/.*= //' | tr -d '_'; }
+function waitQueueEmpty() {
+    for i in $(seq 1 60); do
+        if [ "$(queueSize)" = "0" ]; then return 0; fi
+        sleep 2
+    done
+    return 1
+}
+
+function testBlacklist()
+{
+    if [[ "$dipBId" < "$dipCId" ]]; then token0="$dipBId"; token1="$dipCId"; else token0="$dipCId"; token1="$dipBId"; fi
+    create_pool 79228162514264337593543950336 10000
+    if [ -z "$poolId" ]; then fail "blacklist setup: pool was not created"; return; fi
+    openPool
+    dfx canister call $poolId stopJobs "(vec {\"SyncTrxsJob\";})" > /dev/null
+    proxyId=`dfx canister id PoolProxy`
+
+    BL_ROOT=$(newUserRoot)
+    BL=$(principalOf $BL_ROOT)
+    echo "  user=$BL minter=$MINTER_PRINCIPAL"
+    if [ -z "$BL" ] || [ "$BL" = "$MINTER_PRINCIPAL" ]; then fail "blacklist setup: no separate user identity"; return; fi
+    dfx canister call $token0 transfer "(principal \"$BL\", 100000000000: nat)" > /dev/null
+    dfx canister call $token1 transfer "(principal \"$BL\", 100000000000: nat)" > /dev/null
+    asUser $BL_ROOT canister call $token0 approve "(principal \"$poolId\", 100000000000: nat)" > /dev/null
+    asUser $BL_ROOT canister call $token1 approve "(principal \"$poolId\", 100000000000: nat)" > /dev/null
+
+    section_header "Blacklist: user opens positions, a limit order and an approval"
+    r=$(asUser $BL_ROOT canister call $poolId depositFrom "(record { token = \"$token0\"; amount = 30000000000: nat; fee = 0: nat; })" 2>&1)
+    expectOk "user depositFrom token0" "$r"
+    r=$(asUser $BL_ROOT canister call $poolId depositFrom "(record { token = \"$token1\"; amount = 30000000000: nat; fee = 0: nat; })" 2>&1)
+    expectOk "user depositFrom token1" "$r"
+    r=$(asUser $BL_ROOT canister call $poolId mint "(record { token0 = \"$token0\"; token1 = \"$token1\"; fee = 10000: nat; tickLower = -2000: int; tickUpper = 2000: int; amount0Desired = \"10000000000\"; amount1Desired = \"10000000000\"; })" 2>&1)
+    expectOk "user mint in-range position" "$r"
+    posA=$(natResult "$r")
+    r=$(asUser $BL_ROOT canister call $poolId mint "(record { token0 = \"$token0\"; token1 = \"$token1\"; fee = 10000: nat; tickLower = 200: int; tickUpper = 400: int; amount0Desired = \"1000000000\"; amount1Desired = \"0\"; })" 2>&1)
+    expectOk "user mint out-of-range position" "$r"
+    posB=$(natResult "$r")
+    r=$(asUser $BL_ROOT canister call $poolId addLimitOrder "(record { positionId = $posB: nat; tickLimit = 400: int; })" 2>&1)
+    expectOk "user addLimitOrder on position $posB" "$r"
+    r=$(asUser $BL_ROOT canister call $poolId approvePosition "(principal \"$MINTER_PRINCIPAL\", $posA: nat)" 2>&1)
+    expectOk "user approves minter on position $posA" "$r"
+    deposit $token0 10000000000
+    deposit $token1 10000000000
+    r=$(dfx canister call $poolId mint "(record { token0 = \"$token0\"; token1 = \"$token1\"; fee = 10000: nat; tickLower = -2000: int; tickUpper = 2000: int; amount0Desired = \"1000000000\"; amount1Desired = \"1000000000\"; })" 2>&1)
+    expectOk "minter mint own position" "$r"
+    posM=$(natResult "$r")
+
+    section_header "Blacklist: a withdraw queued before blacklisting is held"
+    # Flood the queue so the user's withdraw is still pending when the blacklist lands.
+    for i in $(seq 1 40); do
+        dfx canister call $poolId withdraw "(record { token = \"$token0\"; fee = 0: nat; amount = 10000000: nat; })" > /dev/null 2>&1 &
+    done
+    wait
+    echo "  queue size after flood: $(queueSize)"
+    w0Before=$(walletOf $token0 $BL)
+    r=$(asUser $BL_ROOT canister call $poolId withdraw "(record { token = \"$token0\"; fee = 0: nat; amount = 5000000000: nat; })" 2>&1)
+    expectOk "user withdraw 5e9 token0 (queued)" "$r"
+    r=$(dfx canister call $poolId setBlacklist "(vec { principal \"$BL\" }, vec {})" 2>&1)
+    expectOk "admin setBlacklist add user" "$r"
+    r=$(dfx canister call --query $poolId getBlacklist 2>&1)
+    if echo "$r" | grep -q "$BL"; then pass "getBlacklist lists the user"; else fail "getBlacklist: $r"; fi
+    if waitQueueEmpty; then pass "withdraw queue drained"; else fail "withdraw queue did not drain: size=$(queueSize)"; fi
+    held=$(dfx canister call --query $poolId getHeldWithdraws 2>&1)
+    heldTx=$(echo "$held" | tr -d '\n' | grep -oE 'txIndex = [0-9_]+' | head -1 | sed -E 's/.*= //' | tr -d '_')
+    if echo "$held" | grep -q "$BL" && [ -n "$heldTx" ]; then pass "user withdraw is held (txIndex=$heldTx)"; else fail "user withdraw not held: $held"; fi
+    w0Held=$(walletOf $token0 $BL)
+    if [ "$w0Held" = "$w0Before" ]; then pass "held withdraw did not reach the user's wallet ($w0Held)"; else fail "user wallet changed while blacklisted: $w0Before -> $w0Held"; fi
+    if [ -n "$heldTx" ]; then
+        r=$(dfx canister call $poolId deleteFailedTransaction "($heldTx: nat, true)" 2>&1)
+        expectBlacklistErr "admin refund of the held withdraw" "$r"
+    fi
+
+    section_header "Blacklist: controllers and admins cannot be blacklisted"
+    r=$(dfx canister call $poolId setBlacklist "(vec { principal \"$MINTER_PRINCIPAL\" }, vec {})" 2>&1)
+    if echo "$r" | grep -q "Controller cannot be blacklisted"; then pass "setBlacklist rejects a controller"; else fail "setBlacklist accepted a controller: $r"; fi
+    adminP=$(dfx canister call --query $poolId getAdmins | grep -oE 'principal "[^"]+"' | head -1 | sed -E 's/principal "(.*)"/\1/')
+    r=$(dfx canister call $poolId setBlacklist "(vec { principal \"$adminP\" }, vec {})" 2>&1)
+    if echo "$r" | grep -q "Admin cannot be blacklisted"; then pass "setBlacklist rejects an admin ($adminP)"; else fail "setBlacklist accepted an admin: $r"; fi
+    r=$(dfx canister call --query $poolId getBlacklist 2>&1)
+    if echo "$r" | grep -q "$adminP"; then fail "admin ended up on the blacklist: $r"; else pass "rejected admin not added"; fi
+
+    section_header "Blacklist: every user call is refused (ingress)"
+    r=$(asUser $BL_ROOT canister call $poolId depositFrom "(record { token = \"$token0\"; amount = 1000: nat; fee = 0: nat; })" 2>&1); expectRefused "user depositFrom" "$r"
+    r=$(asUser $BL_ROOT canister call $poolId deposit "(record { token = \"$token0\"; amount = 1000: nat; fee = 0: nat; })" 2>&1); expectRefused "user deposit" "$r"
+    r=$(asUser $BL_ROOT canister call $poolId withdraw "(record { token = \"$token1\"; fee = 0: nat; amount = 1000: nat; })" 2>&1); expectRefused "user withdraw" "$r"
+    r=$(asUser $BL_ROOT canister call $poolId withdrawToSubaccount "(record { token = \"$token1\"; fee = 0: nat; amount = 1000: nat; subaccount = blob \"\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\01\" })" 2>&1); expectRefused "user withdrawToSubaccount" "$r"
+    r=$(asUser $BL_ROOT canister call $poolId swap "(record { zeroForOne = true; amountIn = \"1000\"; amountOutMinimum = \"0\"; })" 2>&1); expectRefused "user swap" "$r"
+    r=$(asUser $BL_ROOT canister call $poolId mint "(record { token0 = \"$token0\"; token1 = \"$token1\"; fee = 10000: nat; tickLower = -2000: int; tickUpper = 2000: int; amount0Desired = \"1000\"; amount1Desired = \"1000\"; })" 2>&1); expectRefused "user mint" "$r"
+    r=$(asUser $BL_ROOT canister call $poolId decreaseLiquidity "(record { positionId = $posA: nat; liquidity = \"1000\"; })" 2>&1); expectRefused "user decreaseLiquidity" "$r"
+    r=$(asUser $BL_ROOT canister call $poolId claim "(record { positionId = $posA: nat; })" 2>&1); expectRefused "user claim" "$r"
+    r=$(asUser $BL_ROOT canister call $poolId removeLimitOrder "($posB: nat)" 2>&1); expectRefused "user removeLimitOrder" "$r"
+    r=$(asUser $BL_ROOT canister call $poolId approvePosition "(principal \"$MINTER_PRINCIPAL\", $posB: nat)" 2>&1); expectRefused "user approvePosition" "$r"
+    r=$(asUser $BL_ROOT canister call $poolId transferPosition "(principal \"$BL\", principal \"$MINTER_PRINCIPAL\", $posA: nat)" 2>&1); expectRefused "user transferPosition" "$r"
+    r=$(asUser $BL_ROOT canister call $poolId withdrawMistransferBalance "(record { address = \"$token0\"; standard = \"ICRC1\" })" 2>&1); expectRefused "user withdrawMistransferBalance" "$r"
+
+    section_header "Blacklist: a blacklisted canister is refused (inter-canister, bypasses inspect)"
+    r=$(dfx canister call $poolId setBlacklist "(vec { principal \"$proxyId\" }, vec {})" 2>&1)
+    expectOk "admin setBlacklist add PoolProxy" "$r"
+    r=$(dfx canister call PoolProxy swap "(principal \"$poolId\", record { zeroForOne = true; amountIn = \"1000\"; amountOutMinimum = \"0\"; })" 2>&1)
+    expectRefused "proxy swap" "$r"
+    r=$(dfx canister call PoolProxy depositFrom "(principal \"$poolId\", record { token = \"$token0\"; amount = 1000: nat; fee = 0: nat; })" 2>&1)
+    expectRefused "proxy depositFrom" "$r"
+    # A blacklisted principal that is later made admin is no longer treated as blacklisted.
+    admins=$(dfx canister call --query $poolId getAdmins | grep -oE 'principal "[^"]+"' | tr '\n' ';')
+    dfx canister call $poolId setAdmins "(vec { $admins principal \"$proxyId\" })" > /dev/null
+    r=$(dfx canister call PoolProxy depositFrom "(principal \"$poolId\", record { token = \"$token0\"; amount = 1000: nat; fee = 0: nat; })" 2>&1)
+    if echo "$r" | grep -qiE "assertion failed|blacklisted"; then fail "blacklisted principal promoted to admin is still blocked: $r"; else pass "promoting a blacklisted principal to admin restores access"; fi
+    dfx canister call $poolId setAdmins "(vec { $admins })" > /dev/null
+    r=$(dfx canister call PoolProxy swap "(principal \"$poolId\", record { zeroForOne = true; amountIn = \"1000\"; amountOutMinimum = \"0\"; })" 2>&1)
+    expectRefused "proxy swap after admin role removed" "$r"
+    r=$(dfx canister call $poolId setBlacklist "(vec {}, vec { principal \"$proxyId\" })" 2>&1)
+    expectOk "admin setBlacklist remove PoolProxy" "$r"
+
+    section_header "Blacklist: others cannot move the user's assets"
+    r=$(dfx canister call $poolId transferPosition "(principal \"$BL\", principal \"$MINTER_PRINCIPAL\", $posA: nat)" 2>&1)
+    expectBlacklistErr "approved spender transferPosition from the user" "$r"
+    r=$(dfx canister call $poolId transferPosition "(principal \"$MINTER_PRINCIPAL\", principal \"$BL\", $posM: nat)" 2>&1)
+    expectBlacklistErr "transferPosition to the user" "$r"
+    r=$(dfx canister call $poolId depositAllAndMint "(record { tickLower = -2000: int; tickUpper = 2000: int; amount0Desired = \"1\"; amount1Desired = \"1\"; positionOwner = principal \"$BL\"; fee0 = 0: nat; fee1 = 0: nat; amount0 = 0: nat; amount1 = 0: nat; })" 2>&1)
+    expectBlacklistErr "admin depositAllAndMint for the user" "$r"
+
+    section_header "Blacklist: the user's limit order does not execute"
+    deposit $token1 6000000000
+    r=$(dfx canister call $poolId swap "(record { zeroForOne = false; amountIn = \"6000000000\"; amountOutMinimum = \"0\"; })" 2>&1)
+    tickNow=$(metaField tick "$(dfx canister call --query $poolId metadata)")
+    if [ -n "$tickNow" ] && [ "$tickNow" -ge 400 ]; then pass "price pushed past the limit (tick=$tickNow)"; else fail "swap did not cross the limit order range: tick=$tickNow $r"; fi
+    sleep 10
+    liqB=$(positionLiquidity $posB)
+    if [ -n "$liqB" ] && [ "$liqB" != "0" ]; then pass "limit order position untouched (liquidity=$liqB)"; else fail "limit order executed for a blacklisted user: liquidity=$liqB"; fi
+
+    section_header "Blacklist: persists across upgrade"
+    upgArgs="(record { address = \"$token0\"; standard = \"DIP20\" }, record { address = \"$token1\"; standard = \"DIP20\" }, principal \"$swapFeeReceiverId\", principal \"`dfx canister id TrustedCanisterManager`\", principal \"$positionIndexId\")"
+    r=`dfx canister install $poolId --mode upgrade --upgrade-unchanged --wasm .dfx/local/canisters/SwapPool/SwapPool.wasm --argument "$upgArgs" --yes 2>&1`
+    if [ "$?" != "0" ]; then fail "pool upgrade failed: $r"; fi
+    r=$(dfx canister call --query $poolId getBlacklist 2>&1)
+    if echo "$r" | grep -q "$BL"; then pass "blacklist survived upgrade"; else fail "blacklist lost on upgrade: $r"; fi
+    r=$(dfx canister call --query $poolId getHeldWithdraws 2>&1)
+    if echo "$r" | grep -q "$BL"; then pass "held withdraw survived upgrade"; else fail "held withdraw lost on upgrade: $r"; fi
+
+    section_header "Blacklist: removal releases the held withdraw and the limit order"
+    r=$(dfx canister call $poolId setBlacklist "(vec {}, vec { principal \"$BL\" })" 2>&1)
+    expectOk "admin setBlacklist remove user" "$r"
+    sleep 15
+    waitQueueEmpty
+    r=$(dfx canister call --query $poolId getHeldWithdraws 2>&1)
+    if echo "$r" | grep -q "$BL"; then fail "withdraw still held after removal: $r"; else pass "held list cleared"; fi
+    w0After=$(walletOf $token0 $BL)
+    if [ -n "$w0After" ] && [ "$w0After" -ge $((w0Before + 5000000000)) ]; then pass "released withdraw reached the wallet ($w0Before -> $w0After)"; else fail "released withdraw not received: $w0Before -> $w0After"; fi
+    liqB=$(positionLiquidity $posB)
+    if [ -z "$liqB" ] || [ "$liqB" = "0" ]; then pass "limit order executed after removal"; else fail "limit order still pending after removal: liquidity=$liqB"; fi
+    r=$(asUser $BL_ROOT canister call $poolId claim "(record { positionId = $posA: nat; })" 2>&1)
+    expectOk "user can claim again" "$r"
+}
+
 testCreatePoolSwitch
 # Set SKIP_REGRESSION=1 to skip the 26-step accuracy suite, SKIP_MODE=1 to skip the withdraw-only suite.
 if [ "${SKIP_REGRESSION:-0}" != "1" ]; then testMintSwap; fi
@@ -965,6 +1126,8 @@ testZeroOutputSwapRejected
     testWithdrawOnlyMode
 fi
 testZeroOutputExploits
+# Set SKIP_BLACKLIST=1 to skip the blacklist suite.
+if [ "${SKIP_BLACKLIST:-0}" != "1" ]; then testBlacklist; fi
 
 summary
 

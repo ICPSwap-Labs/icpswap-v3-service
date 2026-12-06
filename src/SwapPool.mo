@@ -128,6 +128,8 @@ shared (initMsg) actor class SwapPool(
     // Independent of _available: upgrade flows toggle _available but never touch the mode.
     private stable var _mode : Types.PoolMode = #WithdrawOnly;
     private stable var _whiteList : [Principal] = [];
+    // Overrides _whiteList. Controllers and admins are never treated as blacklisted.
+    private stable var _blacklist : [Principal] = [];
     /// pool invariant metadatas.
     private stable var _token0 : Types.Token = PoolUtils.sort(token0, token1).0;
     private stable var _token1 : Types.Token = PoolUtils.sort(token0, token1).1;
@@ -236,9 +238,10 @@ shared (initMsg) actor class SwapPool(
         // current tick is outside the position's range. Trigger off position bounds, not
         // tickLimit. RBTree ordering by tickLimit does not match position-bound ordering,
         // so we cannot break early.
+        // Orders of blacklisted owners stay in the tree and trigger once the owner is removed from the blacklist.
         for ((key, value) in RBTree.iter(_lowerLimitOrders.share(), #bwd)) {
             let pos = _positionTickService.getUserPosition(value.userPositionId);
-            if (_tick < pos.tickLower) {
+            if (_tick < pos.tickLower and not _isBlacklisted(value.owner)) {
                 _log("[INFO][_checkLimitOrder] match Lower: pid=" # Nat.toText(value.userPositionId) # " tick=" # Int.toText(_tick) # " tickLower=" # Int.toText(pos.tickLower) # " tickUpper=" # Int.toText(pos.tickUpper) # " tickLimit=" # Int.toText(key.tickLimit));
                 _lowerLimitOrders.delete({ timestamp = key.timestamp; tickLimit = key.tickLimit; });
                 _pushLimitOrderStack((#Lower, key, value));
@@ -247,7 +250,7 @@ shared (initMsg) actor class SwapPool(
         };
         for ((key, value) in RBTree.iter(_upperLimitOrders.share(), #fwd)) {
             let pos = _positionTickService.getUserPosition(value.userPositionId);
-            if (_tick >= pos.tickUpper) {
+            if (_tick >= pos.tickUpper and not _isBlacklisted(value.owner)) {
                 _log("[INFO][_checkLimitOrder] match Upper: pid=" # Nat.toText(value.userPositionId) # " tick=" # Int.toText(_tick) # " tickLower=" # Int.toText(pos.tickLower) # " tickUpper=" # Int.toText(pos.tickUpper) # " tickLimit=" # Int.toText(key.tickLimit));
                 _upperLimitOrders.delete({ timestamp = key.timestamp; tickLimit = key.tickLimit; });
                 _pushLimitOrderStack((#Upper, key, value));
@@ -388,6 +391,9 @@ shared (initMsg) actor class SwapPool(
     };
     
     private stable var _withdrawQueue = List.nil<Types.WithdrawQueueItem>();
+    // Queue items whose caller or recipient is blacklisted. The balance is already deducted,
+    // so they go back into _withdrawQueue once neither principal is blacklisted.
+    private stable var _heldWithdraws = List.nil<Types.WithdrawQueueItem>();
     private var _isProcessingWithdrawQueue : Bool = false;
     private var _withdrawQueueGeneration : Nat = 0;
     // Items popped from _withdrawQueue whose ledger call has not returned yet. A force restart does not clear this,
@@ -415,6 +421,23 @@ shared (initMsg) actor class SwapPool(
             ignore Timer.setTimer<system>(#nanoseconds(0), _processWithdrawQueue);
         };
     };
+
+    private func _isWithdrawBlocked(item : Types.WithdrawQueueItem) : Bool {
+        _isBlacklisted(item.caller) or _isBlacklisted(item.to.owner)
+    };
+
+    private func _isHeldWithdraw(txIndex : Nat) : Bool {
+        List.some<Types.WithdrawQueueItem>(_heldWithdraws, func(item : Types.WithdrawQueueItem) : Bool { item.txIndex == txIndex });
+    };
+
+    private func _releaseHeldWithdraws<system>() : () {
+        let (blocked, released) = List.partition<Types.WithdrawQueueItem>(_heldWithdraws, _isWithdrawBlocked);
+        _heldWithdraws := blocked;
+        if (not List.isNil(released)) {
+            _withdrawQueue := List.append(_withdrawQueue, released);
+            _tryStartProcessing<system>();
+        };
+    };
     
     private func _processWithdrawQueue() : async () {
         let myGeneration = _withdrawQueueGeneration;
@@ -440,6 +463,11 @@ shared (initMsg) actor class SwapPool(
                         if (not shouldProcess) {
                             _withdrawQueue := rest;
                             if (not List.isNil(rest)) { ignore Timer.setTimer<system>(#nanoseconds(500_000_000), _processWithdrawQueue); } else { _isProcessingWithdrawQueue := false; };
+                        } else if (_isWithdrawBlocked(item)) {
+                            _withdrawQueue := rest;
+                            _heldWithdraws := List.append(_heldWithdraws, List.make(item));
+                            _log("[WARN][_processWithdrawQueue] Withdraw held for blacklisted principal: txIndex=" # Nat.toText(item.txIndex) # ", caller=" # Principal.toText(item.caller) # ", to=" # Principal.toText(item.to.owner));
+                            if (not List.isNil(rest)) { ignore Timer.setTimer<system>(#nanoseconds(0), _processWithdrawQueue); } else { _isProcessingWithdrawQueue := false; };
                         } else {
                             // Normal processing
                             _withdrawQueue := rest;
@@ -625,7 +653,7 @@ shared (initMsg) actor class SwapPool(
         return #ok(sortedOrders);
     };
 
-    private func _assertAccessible(caller : Principal) { assert(_isAvailable(caller)); };
+    private func _assertAccessible(caller : Principal) { assert(_isAvailable(caller) and not _isBlacklisted(caller)); };
 
     private func _assertNotAnonymous(caller : Principal) { assert(not Principal.isAnonymous(caller)); };
     
@@ -1751,6 +1779,7 @@ shared (initMsg) actor class SwapPool(
         _assertAccessible(caller);
         _checkAdminPermission(caller);
         if (not _isTradingAllowed(caller)) { return #err(_withdrawOnlyError()); };
+        if (_isBlacklisted(args.positionOwner)) { return #err(_blacklistedError(args.positionOwner)); };
         if (not _checkUserPositionLimit()) {
             return #err(#InternalError("Number of user position exceeds limit"));
         };
@@ -2506,6 +2535,8 @@ shared (initMsg) actor class SwapPool(
         if ((not Text.equal(sender, spender)) and (not Principal.equal(msg.caller, from))) {
             return #err(#InternalError("Permission denied"));
         };
+        if (_isBlacklisted(from)) { return #err(_blacklistedError(from)); };
+        if (_isBlacklisted(to)) { return #err(_blacklistedError(to)); };
 
         var owner = PrincipalUtils.toAddress(from);
         switch (_positionTickService.getUserPositionIds().get(owner)) {
@@ -2554,6 +2585,9 @@ shared (initMsg) actor class SwapPool(
         if (_isQueuedWithdraw(txIndex)) {
             return ?"Cannot refund: withdraw is still queued. Restart the withdraw queue so the original transfer can finish.";
         };
+        if (_isHeldWithdraw(txIndex)) {
+            return ?"Cannot refund: withdraw is held for a blacklisted principal. Remove it from the blacklist to release the original transfer.";
+        };
         null
     };
 
@@ -2583,6 +2617,7 @@ shared (initMsg) actor class SwapPool(
         _checkAdminPermission(msg.caller);
         switch (_txState.getTransaction(txId)) { 
             case (?transaction) {
+                if (refund and _isBlacklisted(transaction.owner)) { return #err(_blacklistedError(transaction.owner)); };
                 if(not refund) {
                     switch (_txState.getTransaction(txId)) {
                         case (null) { _log("[WARN][deleteFailedTransaction] Transaction not found: txId=" # Nat.toText(txId)); };
@@ -3344,6 +3379,30 @@ shared (initMsg) actor class SwapPool(
         _mode := mode;
     };
     public query func getMode() : async Types.PoolMode { _mode };
+    // Applies remove before add, so a principal listed in both ends up blacklisted.
+    public shared (msg) func setBlacklist(add : [Principal], remove : [Principal]) : async Result.Result<[Principal], Types.Error> {
+        _assertAccessible(msg.caller);
+        _checkAdminPermission(msg.caller);
+        for (p in add.vals()) {
+            if (Prim.isController(p)) { return #err(#InternalError("Controller cannot be blacklisted: " # Principal.toText(p))); };
+            if (CollectionUtils.arrayContains<Principal>(_admins, p, Principal.equal)) { return #err(#InternalError("Admin cannot be blacklisted: " # Principal.toText(p))); };
+        };
+        let next = Buffer.fromArray<Principal>(Array.filter<Principal>(_blacklist, func(p : Principal) : Bool {
+            not CollectionUtils.arrayContains<Principal>(remove, p, Principal.equal)
+        }));
+        for (p in add.vals()) {
+            if (not Buffer.contains<Principal>(next, p, Principal.equal)) { next.add(p); };
+        };
+        _blacklist := Buffer.toArray(next);
+        if (remove.size() > 0) {
+            _releaseHeldWithdraws<system>();
+            ignore Timer.setTimer<system>(#nanoseconds (0), _checkLimitOrder);
+        };
+        _log("[INFO][setBlacklist] caller=" # Principal.toText(msg.caller) # ", add=" # debug_show(add) # ", remove=" # debug_show(remove));
+        #ok(_blacklist)
+    };
+    public query func getBlacklist() : async [Principal] { _blacklist };
+    public query func getHeldWithdraws() : async [Types.WithdrawQueueItem] { List.toArray(_heldWithdraws) };
     private func _isPrivileged(caller: Principal) : Bool {
         CollectionUtils.arrayContains<Principal>(_whiteList, caller, Principal.equal)
             or CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal)
@@ -3360,6 +3419,12 @@ shared (initMsg) actor class SwapPool(
         };
     };
     private func _withdrawOnlyError() : Types.Error { #InternalError("Pool is in withdraw-only mode") };
+    private func _isBlacklisted(p : Principal) : Bool {
+        (not Prim.isController(p))
+            and (not CollectionUtils.arrayContains<Principal>(_admins, p, Principal.equal))
+            and CollectionUtils.arrayContains<Principal>(_blacklist, p, Principal.equal)
+    };
+    private func _blacklistedError(p : Principal) : Types.Error { #InternalError("Principal is blacklisted: " # Principal.toText(p)) };
     private func _checkControllerPermission(caller: Principal) {
         assert(Prim.isController(caller));
     };
@@ -3379,6 +3444,7 @@ shared (initMsg) actor class SwapPool(
             case (#depositAllAndMint _)      { CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or Prim.isController(caller) };
             case (#setAvailable _)           { CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or Prim.isController(caller) };
             case (#setMode _)                { CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or Prim.isController(caller) };
+            case (#setBlacklist _)           { CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or Prim.isController(caller) };
             case (#setWhiteList _)           { CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or Prim.isController(caller) };
             case (#getTokenBalance _)        { CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or Prim.isController(caller) };
             // Anyone
@@ -3656,12 +3722,14 @@ shared (initMsg) actor class SwapPool(
             case (#checkOwnerOfUserPosition _) { true };
             case (#getAdmins _) { true };
             case (#getAvailabilityState _) { true };
+            case (#getBlacklist _) { true };
             case (#getCachedTokenFee _) { true };
             case (#getClaimLog _) { true };
             case (#getDebugLog _) { true };
             case (#getFailedLimitOrders _) { true };
             case (#getFailedTransactions _) { true };
             case (#getFeeGrowthGlobal _) { true };
+            case (#getHeldWithdraws _) { true };
             case (#getInitArgs _) { true };
             case (#getJobs _) { true };
             case (#getLimitOrderAvailabilityState _) { true };
@@ -3727,6 +3795,7 @@ shared (initMsg) actor class SwapPool(
         caller : Principal;
         msg : Types.SwapPoolMsg;
     }) : Bool {
+        if (_isBlacklisted(caller)) { return false; };
         // inspect only sees ingress update calls, so a query method arriving here would run replicated at the pool's expense.
         if (_isQueryMethod(msg)) {
             return CollectionUtils.arrayContains<Principal>(_admins, caller, Principal.equal) or Prim.isController(caller);
