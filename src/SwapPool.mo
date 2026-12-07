@@ -748,6 +748,9 @@ shared (initMsg) actor class SwapPool(
                 return #err("modify position failed: " # debug_show (code));
             };
         };
+        if (data.amount0 < 0 or data.amount1 < 0) {
+            return #err("add liquidity produced negative amounts: amount0=" # debug_show (data.amount0) # ", amount1=" # debug_show (data.amount1));
+        };
         _liquidity := data.liquidityAfter;
 
         return #ok({
@@ -809,6 +812,9 @@ shared (initMsg) actor class SwapPool(
             )
         ) {
             case (#ok(result)) { result }; case (#err(code)) { return #err("Remove liquidity modify position failed: " # debug_show (code));};
+        };
+        if (data.amount0 > 0 or data.amount1 > 0) {
+            return #err("Remove liquidity produced positive amounts: amount0=" # debug_show (data.amount0) # ", amount1=" # debug_show (data.amount1));
         };
         var amount0 = IntUtils.toNat(-data.amount0, 128);
         var amount1 = IntUtils.toNat(-data.amount1, 128);
@@ -1177,7 +1183,24 @@ shared (initMsg) actor class SwapPool(
                                 case (_) { }; 
                             };
                         };
-                        case (#Err(e)) { ignore _txState.refundFailed(txIndex, debug_show(e)); };
+                        case (#Err(e)) {
+                            // The ledger explicitly rejected the transfer, so no funds left the pool: re-credit and close the tx
+                            // so it cannot be refunded a second time through deleteFailedTransaction.
+                            ignore _txState.refundFailed(txIndex, debug_show(e));
+                            switch (e) {
+                                // A duplicate means an identical transfer already landed on the ledger, so the funds did leave the pool.
+                                case (#Duplicate(_)) {
+                                    _log("[ERROR][__refund] Ledger reported duplicate transfer, not re-crediting: txIndex=" # Nat.toText(txIndex) # ", owner=" # Principal.toText(to.owner) # ", token=" # token.address # ", amount=" # Nat.toText(amount) # ", error=" # debug_show(e));
+                                };
+                                case (_) {
+                                    if (_tokenHolderService.deposit(to.owner, token, amount)) {
+                                        try { _pushSwapInfoCache(txIndex); } catch (err) { _log("[WARN][__refund] Push swap info cache failed after re-credit: txIndex=" # Nat.toText(txIndex) # ", error=" # Error.message(err)); };
+                                    } else {
+                                        _log("[ERROR][__refund] Re-credit after rejected transfer failed: txIndex=" # Nat.toText(txIndex) # ", owner=" # Principal.toText(to.owner) # ", token=" # token.address # ", amount=" # Nat.toText(amount));
+                                    };
+                                };
+                            };
+                        };
                     };
                 } catch (e) {
                     ignore _txState.refundFailed(txIndex, debug_show (Error.message(e)));
@@ -1208,7 +1231,9 @@ shared (initMsg) actor class SwapPool(
                 case (_) { return #err(#InternalError("Transaction not found")); };
             }
         } else {
-            ignore _txState.refundFailed(txIndex, "Insufficient balance");
+            // Nothing was debited, so the tx must not stay #Failed where deleteFailedTransaction would re-credit it.
+            _log("[INFO][_refund] Insufficient balance, deleting transaction: txIndex=" # Nat.toText(txIndex));
+            _txState.delete(txIndex);
             return #err(#InternalError("Insufficient balance"));
         };
     };
@@ -2644,7 +2669,13 @@ shared (initMsg) actor class SwapPool(
                                     return #err(#InternalError(errMsg));
                                 };
                             };
-                            case (#Failed) {};
+                            case (#Failed) {
+                                if (_isDuplicateRefund(i.err)) {
+                                    let errMsg = "Cannot refund: the ledger reported this refund as a duplicate, so the funds already left the pool. Error=" # debug_show(i.err);
+                                    _log("[ERROR][deleteFailedTransaction] Duplicate refund recovery rejected: txId=" # Nat.toText(txId) # ", " # errMsg);
+                                    return #err(#InternalError(errMsg));
+                                };
+                            };
                         };
                     };
                     case (#Deposit(i)) {
@@ -3453,7 +3484,7 @@ shared (initMsg) actor class SwapPool(
     };
 
     // --------------------------- Version Control ------------------------------------
-    private var _version : Text = "3.7.8";
+    private var _version : Text = "3.7.9";
     public query func getVersion() : async Text { _version };
     // --------------------------- mistransfer recovery ------------------------------------
     private let _MISTRANSFER_WINDOW_NS : Int = 60_000_000_000;
@@ -3601,10 +3632,18 @@ shared (initMsg) actor class SwapPool(
             case (#ExecuteLimitOrder(info)) { info.status == #Failed };
         };
     };
-    // A failed withdraw still in _txState has its balance deducted and not yet refunded.
+    // A refund the ledger reported as a duplicate already left the pool, so it is not owed to the user.
+    private func _isDuplicateRefund(refundErr: ?Tx.Error): Bool {
+        switch (refundErr) {
+            case (?err) { Text.startsWith(err, #text "#Duplicate") };
+            case (null) { false };
+        };
+    };
+    // A failed withdraw or refund still in _txState has its balance deducted and not yet refunded.
     private func _isUnrefundedFailedWithdraw(transaction: Tx.Transaction): Bool {
         switch (transaction.action) {
             case (#Withdraw(info)) { info.status == #Failed };
+            case (#Refund(info)) { info.status == #Failed and not _isDuplicateRefund(info.err) };
             case (#OneStepSwap(info)) { info.withdraw.status == #Failed };
             case (_) { false };
         };

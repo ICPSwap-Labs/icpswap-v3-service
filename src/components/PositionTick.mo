@@ -278,6 +278,11 @@ module PositionTick {
             if (not _checkTicks(tickLower, tickUpper)) {
                 return #err("illegal ticks");
             };
+            // SafeInt.Int128 wraps out-of-range values instead of rejecting them, so the delta must be bounded before
+            // any narrowing. maxLiquidityPerTick is far below INT_128_MAX and no position can legitimately exceed it.
+            if (Int.abs(liquidityDelta) > maxLiquidityPerTick) {
+                return #err("illegal liquidityDelta: liquidityDelta=" # debug_show(liquidityDelta) # ", maxLiquidityPerTick=" # debug_show(maxLiquidityPerTick));
+            };
             // var position = 
             switch (_updatePosition(
                 SafeInt.Int24(tickLower),
