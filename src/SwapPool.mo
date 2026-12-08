@@ -764,11 +764,27 @@ shared (initMsg) actor class SwapPool(
     // These fields are accounting/telemetry and must not interrupt the main business flow.
     private func _natSubClamp(a : Nat, b : Nat) : Nat = if (b > a) { 0 } else { a - b };
 
+    // A user position can never hold more liquidity than its range, and a range never exceeds maxLiquidityPerTick.
+    // Positions written before the liquidityDelta bound may break this; removing liquidity from them would pay out
+    // the other LPs' share of the range, so they stay frozen.
+    private func _checkUserPositionLiquidity(positionId : Nat, userPositionInfo : Types.UserPositionInfo) : Result.Result<(), Text> {
+        let positionKey = "" # Int.toText(userPositionInfo.tickLower) # "_" # Int.toText(userPositionInfo.tickUpper) # "";
+        let rangeLiquidity = _positionTickService.getPosition(positionKey).liquidity;
+        if (userPositionInfo.liquidity > _maxLiquidityPerTick or userPositionInfo.liquidity > rangeLiquidity) {
+            return #err("Inconsistent position liquidity: positionId=" # Nat.toText(positionId) # ", liquidity=" # Nat.toText(userPositionInfo.liquidity) # ", rangeLiquidity=" # Nat.toText(rangeLiquidity) # ", maxLiquidityPerTick=" # Nat.toText(_maxLiquidityPerTick));
+        };
+        #ok();
+    };
+
     private func _decreaseLiquidity(owner : Principal, loArgs : Types.DecreaseLimitOrderArgs, args : Types.DecreaseLiquidityArgs) : Result.Result<{ amount0 : Nat; amount1 : Nat }, Types.Error> {
         var userPositionInfo = _positionTickService.getUserPosition(args.positionId);
         var liquidityDelta = TextUtils.toNat(args.liquidity);
         if (Nat.equal(liquidityDelta, 0)) { return #err(#InternalError("Illegal liquidity delta")); };
         if (liquidityDelta > userPositionInfo.liquidity) { return #err(#InternalError("Illegal liquidity delta")); };
+        switch (_checkUserPositionLiquidity(args.positionId, userPositionInfo)) {
+            case (#ok(_)) {};
+            case (#err(msg)) { return #err(#InternalError(msg)); };
+        };
         var collectResult = { amount0 = 0; amount1 = 0 };
         ignore switch (_removeLiquidity(args.positionId, liquidityDelta)) {
             case (#ok(result)) { result };
@@ -797,6 +813,10 @@ shared (initMsg) actor class SwapPool(
 
     private func _removeLiquidity(positionId : Nat, liquidityDelta : Nat) : Result.Result<{ amount0 : Nat; amount1 : Nat }, Text> {
         var userPositionInfo = _positionTickService.getUserPosition(positionId);
+        switch (_checkUserPositionLiquidity(positionId, userPositionInfo)) {
+            case (#ok(_)) {};
+            case (#err(msg)) { return #err(msg); };
+        };
         var data = switch (
             _positionTickService.modifyPosition(
                 _tick,
@@ -3484,7 +3504,7 @@ shared (initMsg) actor class SwapPool(
     };
 
     // --------------------------- Version Control ------------------------------------
-    private var _version : Text = "3.7.9";
+    private var _version : Text = "3.7.10";
     public query func getVersion() : async Text { _version };
     // --------------------------- mistransfer recovery ------------------------------------
     private let _MISTRANSFER_WINDOW_NS : Int = 60_000_000_000;
